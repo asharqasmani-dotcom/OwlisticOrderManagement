@@ -337,6 +337,7 @@
     isSuperAdmin: isSuperAdmin,
     accountName: accountName,
     sameAccount: sameAccount,
+    belongsToAccount: belongsToAccount,
     login: login,
     logout: logout,
     nextPath: nextPath,
