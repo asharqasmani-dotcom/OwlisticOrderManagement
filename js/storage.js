@@ -128,7 +128,7 @@
   }
 
   function orderNumberOf(id) {
-    const match = String(id || "").match(/(\d+)/);
+    const match = String(id || "").match(/^ORD-(\d+)$/i);
     return match ? parseInt(match[1], 10) : 0;
   }
 
@@ -201,7 +201,14 @@
     const conflict = orders.find(function (item) {
       return item && item.id === to && item.id !== from;
     });
-    if (conflict) return from;
+    if (conflict) {
+      const draft = accountHint && accountHint.submissionId;
+      if (!draft) return from;
+      saveOrders(orders.filter(function (item) {
+        return item.id !== from || item.submissionId !== draft;
+      }));
+      return to;
+    }
     const index = orders.findIndex(function (item) {
       if (!item || item.id !== from) return false;
       if (!accountHint || !accountKeyOf(accountHint)) return true;
@@ -1890,7 +1897,11 @@
     const existing = order && order.id
       ? findOrderInList(orders, order.id, order)
       : null;
-    if (existing) keepSchedule(order, existing);
+    if (existing) {
+      keepSchedule(order, existing);
+      if (order.submissionId == null) order.submissionId = existing.submissionId;
+      if (order.pendingCreation == null) order.pendingCreation = existing.pendingCreation;
+    }
     normalizeSchedule(order);
     order.status = computeStatus(order);
     order.revisions = normalizeRevisions(order.revisions);
@@ -1907,13 +1918,9 @@
       else order.id = "";
     }
     if (!order.id) {
-      let id = nextOrderId();
-      let guard = 0;
-      while (guard < 120 && (findOrderInList(orders, id, order) || isDeletedOrder(id))) {
-        id = nextOrderId();
-        guard += 1;
-      }
-      order.id = id;
+      order.submissionId = global.crypto.randomUUID();
+      order.id = "DRAFT-" + order.submissionId;
+      order.pendingCreation = true;
       order.createdAt = stamp;
       order.updatedAt = stamp;
       if (order.pendingSave == null) order.pendingSave = true;
@@ -2185,7 +2192,7 @@
     return parseMessageThreadText(order && order.messageText);
   }
 
-  function hydrateImportedOrder(order, previous) {
+  function hydrateImportedOrder(order, previous, useServerSchedule) {
     const account = accountForName(order.accountName || order.tabName || "");
     if (account) order.accountId = account.id;
     if (previous && !sameOrderIdentity(order, previous)) {
@@ -2296,7 +2303,7 @@
     } else {
       order.revisionsData = buildRevisionsData(order);
     }
-    return mergeSchedule(fillOrderAccountProfile(order, previous), previous);
+    return mergeSchedule(fillOrderAccountProfile(order, previous), useServerSchedule ? null : previous);
   }
 
   function isFreshUnsyncedOrder(order) {
@@ -2342,17 +2349,16 @@
     return getOrders();
   }
 
-  function replaceOrders(incoming) {
+  function replaceOrders(incoming, options) {
     const previousAll = getOrders();
     const rows = incoming || [];
-    if (!rows.length && previousAll.length) return previousAll;
     const next = [];
     const seen = {};
     rows.forEach(function (order) {
       if (!order || !order.id) return;
       if (isDeletedOrder(order.id)) forgetDeletedOrder(order.id);
       const previous = previousAll.find(function (item) { return sameOrderIdentity(item, order); }) || null;
-      const hydrated = keepPendingSave(previous, order, hydrateImportedOrder(order, previous));
+      const hydrated = keepPendingSave(previous, order, hydrateImportedOrder(order, previous, options && options.useServerSchedule));
       rememberOrderNumber(hydrated.id);
       seen[hydrated.id] = true;
       next.push(hydrated);
