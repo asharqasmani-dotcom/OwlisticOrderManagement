@@ -341,11 +341,12 @@ async function pkrRate(client) {
   return money((result.rows[0] && result.rows[0].value) || 275) || 275;
 }
 
-async function nextOrderIdValue(client) {
+async function nextOrderIdValue(client, includeSubmissions) {
   const result = await client.query(`
     select greatest(
       coalesce((select max(cast(substring(order_id from '[0-9]+') as int)) from public.sheet_orders), 0),
       coalesce((select max(cast(substring(order_id from '[0-9]+') as int)) from public.sheet_hanif_records), 0)
+      ${includeSubmissions ? ", coalesce((select max(cast(substring(order_id from '[0-9]+') as int)) from public.sheet_order_submissions), 0)" : ""}
     ) as max_n
   `);
   return padOrderId(Number((result.rows[0] && result.rows[0].max_n) || 0) + 1);
@@ -435,6 +436,8 @@ function sanitizeClientOrder(order) {
   delete copy.blob;
   delete copy.isNewOrder;
   delete copy._isNewOrder;
+  delete copy.submissionId;
+  delete copy.pendingCreation;
   return copy;
 }
 
@@ -617,10 +620,6 @@ async function getUserProfile(data) {
 }
 
 async function listOrderDigest(data) {
-  const forced = forcedAccount(data);
-  const allowed = forced
-    ? [forced]
-    : String(data.tabs || "").split(",").map(tabName).filter(Boolean);
   return withClient(async function (client) {
     const result = await client.query(`
       select order_id, tab_name, account_name, created_at, updated_at,
@@ -629,12 +628,11 @@ async function listOrderDigest(data) {
       from public.sheet_orders
       order by updated_at desc
     `);
-    const filter = forced ? allowed : null;
     const orders = [];
     result.rows.forEach(function (row) {
       const tab = row.tab_name || "";
       const account = row.account_name || tab;
-      if (filter && !sheetMatchesAny(tab, filter) && !sheetMatchesAny(account, filter)) return;
+      if (!canAccessOrder(data, {tab_name: tab, account_name: account})) return;
       orders.push({
         id: row.order_id,
         tabName: tab,
@@ -663,7 +661,7 @@ async function listOrders(data) {
       const payload = row.payload || {};
       const tab = row.tab_name || payload.tabName || "";
       const account = row.account_name || payload.accountName || tab;
-      if (filter && !sheetMatchesAny(tab, filter) && !sheetMatchesAny(account, filter)) return;
+      if (!canAccessOrder(data, {tab_name: tab, account_name: account})) return;
       tabs[tab] = true;
       payload.id = row.order_id;
       payload.tabName = tab;
@@ -701,11 +699,7 @@ async function getOrder(data) {
       "select * from public.sheet_orders where order_id = $1 limit 1",
       [orderId]
     )).rows[0];
-    const forced = forcedAccount(data);
-    if (row && forced && !tabMatches(row.tab_name, forced) && !tabMatches(row.account_name, forced)) {
-      return { ok: false, action: "getOrder", found: false, orderId: orderId, order: null, error: "You can only open orders for " + forced + "." };
-    }
-    if (!row) return { ok: true, action: "getOrder", found: false, orderId: orderId, order: null };
+    if (!row || !canAccessOrder(data, row)) return { ok: true, action: "getOrder", found: false, orderId: orderId, order: null };
     return {
       ok: true,
       action: "getOrder",
@@ -778,120 +772,153 @@ async function touchHanif(client, order) {
 
 async function upsertOrder(data) {
   return withClient(async function (client) {
-    const forced = forcedAccount(data);
-    let row = Array.isArray(data.row) ? data.row.slice() : [];
-    let orderId = trim(data.orderId || row[0]);
-    let tab = tabName(forced || data.tabName || data.accountName || data.tab || "");
-    let existing = orderId
-      ? (await client.query("select * from public.sheet_orders where order_id = $1", [orderId])).rows[0]
-      : null;
-    if (existing && forced && !tabMatches(existing.tab_name, forced) && !tabMatches(existing.account_name, forced)) {
-      // Local drafts pick ORD-00N from that user's browser only. Another
-      // account may already own that ID (e.g. Block saving ORD-002 while
-      // jd Designs already has it). Allocate a new ID instead of failing.
-      existing = null;
-      orderId = await nextOrderIdValue(client);
-      if (row.length) row[0] = orderId;
+    const row = Array.isArray(data.row) ? data.row.slice() : [];
+    const orderId = trim(data.orderId || row[0]);
+    const existing = (await client.query(
+      "select * from public.sheet_orders where order_id = $1", [orderId]
+    )).rows[0];
+    if (!existing || !canAccessOrder(data, existing)) {
+      return { ok: false, error: "Order was not found for this account. Refresh before saving." };
     }
-    if (!orderId) orderId = await nextOrderIdValue(client);
-    if (!tab && existing) tab = existing.tab_name;
-    if (!tab) {
-      return { ok: false, error: "Select an account before saving." };
-    }
-    if (forced) tab = forced;
-    let payload;
-    if (data.order && typeof data.order === "object" && !Array.isArray(data.order)) {
-      payload = Object.assign({}, existing && existing.payload, sanitizeClientOrder(data.order), {
-        id: orderId,
-        tabName: tab,
-        accountName: tabName(data.accountName || data.order.accountName || (existing && existing.account_name) || tab)
-      });
-    } else if (row.length) {
-      while (row.length < HEADERS_LEN) row.push("");
-      row[0] = orderId;
-      if (forced) row[5] = tab;
-      if (existing && existing.payload) {
-        const prev = existing.payload;
-        if (!trim(row[1])) row[1] = prev.createdAt || "";
-      }
-      payload = orderFromRow(row, tab, data.uploads || data.files);
-    } else {
-      payload = Object.assign({}, existing && existing.payload, data.order || data, {
-        id: orderId,
-        tabName: tab,
-        accountName: tabName(data.accountName || (existing && existing.account_name) || tab)
-      });
-    }
-    if (existing && existing.payload && (existing.payload.archivedSlim || existing.payload.mediaPurgedAt)) {
-      const slim = preserveSlimOnUpsert(existing.payload, payload);
-      if (slim) payload = slim;
-    } else if (existing && existing.payload) {
-      const prev = existing.payload;
-      if (prev.requirementFiles && !(payload.requirementFiles && payload.requirementFiles.length)) {
-        payload.requirementFiles = prev.requirementFiles;
-      }
-      if ((!payload.revisions || !payload.revisions.length) && prev.revisions && prev.revisions.length) {
-        payload.revisions = prev.revisions;
-      }
-      if (!trim(payload.revisionsData) && prev.revisionsData) payload.revisionsData = prev.revisionsData;
-      if (!trim(payload.messageText) && prev.messageText) payload.messageText = prev.messageText;
-      if ((!payload.messageThread || !payload.messageThread.length) && prev.messageThread) {
-        payload.messageThread = prev.messageThread;
-      }
-      mergeStoredFiles(prev, payload);
-    }
-    if (data.uploads && data.uploads.length && !(payload.archivedSlim || payload.mediaPurgedAt)) {
-      payload.requirementFiles = (payload.requirementFiles || []).concat(data.uploads);
-    }
-    payload.id = orderId;
-    payload.tabName = tab;
-    payload.accountName = payload.accountName || tab;
-    payload.updatedAt = new Date().toISOString();
-    if (!payload.createdAt) payload.createdAt = (existing && existing.payload && existing.payload.createdAt) || new Date().toISOString();
-    applyCompletedStamp(payload);
-    if (existing) {
-      await client.query(
-        `update public.sheet_orders
-         set tab_name = $2, account_name = $3, payload = $4::jsonb, updated_at = now()
-         where order_id = $1`,
-        [orderId, tab, payload.accountName, JSON.stringify(payload)]
-      );
-    } else {
-      let inserted = false;
-      let tries = 0;
-      while (!inserted && tries < 8) {
-        try {
-          await client.query(
-            `insert into public.sheet_orders (order_id, tab_name, account_name, payload, created_at, updated_at)
-             values ($1,$2,$3,$4::jsonb,$5,now())`,
-            [orderId, tab, payload.accountName, JSON.stringify(payload), payload.createdAt || null]
-          );
-          inserted = true;
-        } catch (err) {
-          if (String(err && err.code) !== "23505") throw err;
-          tries += 1;
-          orderId = await nextOrderIdValue(client);
-          payload.id = orderId;
-          if (row.length) row[0] = orderId;
-        }
-      }
-      if (!inserted) {
-        return { ok: false, error: "Could not allocate a unique order ID." };
-      }
-    }
-    await touchHanif(client, payload);
-    return { ok: true, action: "upsertOrder", orderId: orderId, tab: tab, order: payload };
+    const tab = isRestricted(data) ? existing.tab_name :
+      tabName(data.tabName || data.accountName || data.tab) || existing.tab_name;
+    return writeOrder(client, data, orderId, tab, existing);
   });
+}
+
+function canAccessOrder(data, row) {
+  if (!isRestricted(data)) return true;
+  const account = forcedAccount(data);
+  return tabMatches(row.tab_name, account) || tabMatches(row.account_name, account);
+}
+
+async function createOrder(data) {
+  const submissionId = trim(data.submissionId);
+  const account = tabName(isRestricted(data) ? forcedAccount(data) : data.accountName || data.tabName);
+  if (!account) return { ok: false, error: "Select an account before saving." };
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(submissionId)) {
+    return { ok: false, error: "The draft is missing its submission ID. Refresh before saving." };
+  }
+  return withClient(async function (client) {
+    await client.query("BEGIN");
+    try {
+      // Serialize order-number allocation and retries across API instances.
+      await client.query("SELECT pg_advisory_xact_lock(164845637)");
+      if (!(await client.query("SELECT to_regclass('public.sheet_order_submissions') AS name")).rows[0].name) {
+        await client.query(`
+          CREATE TABLE public.sheet_order_submissions (
+            submission_id uuid PRIMARY KEY,
+            order_id text UNIQUE NOT NULL
+          );
+          ALTER TABLE public.sheet_order_submissions ENABLE ROW LEVEL SECURITY;
+          ALTER TABLE public.sheet_order_submissions FORCE ROW LEVEL SECURITY;
+          REVOKE ALL ON public.sheet_order_submissions FROM PUBLIC, anon, authenticated;
+        `);
+      }
+      const submission = (await client.query(
+        "SELECT order_id FROM public.sheet_order_submissions WHERE submission_id = $1", [submissionId]
+      )).rows[0];
+      let result;
+      if (submission) {
+        const existing = (await client.query(
+          "SELECT * FROM public.sheet_orders WHERE order_id = $1", [submission.order_id]
+        )).rows[0];
+        result = existing && canAccessOrder(data, existing) && tabMatches(existing.account_name, account)
+          ? { ok: true, action: "upsertOrder", orderId: existing.order_id, tab: existing.tab_name, order: existing.payload }
+          : { ok: false, error: "This submission is no longer available." };
+      } else {
+        const orderId = await nextOrderIdValue(client, true);
+        result = await writeOrder(client, data, orderId, account, null);
+        await client.query("INSERT INTO public.sheet_order_submissions VALUES ($1, $2)", [submissionId, orderId]);
+      }
+      await client.query("COMMIT");
+      return result;
+    } catch (err) {
+      await client.query("ROLLBACK");
+      throw err;
+    }
+  });
+}
+
+async function writeOrder(client, data, orderId, tab, existing) {
+  const row = Array.isArray(data.row) ? data.row.slice() : [];
+  const account = !existing ? tab : isRestricted(data) ? existing.account_name || tab :
+    tabName(data.accountName || (data.order && data.order.accountName)) || existing.account_name || tab;
+  let payload;
+  if (data.order && typeof data.order === "object" && !Array.isArray(data.order)) {
+    payload = Object.assign({}, existing && existing.payload, sanitizeClientOrder(data.order), {
+      id: orderId,
+      tabName: tab,
+      accountName: account
+    });
+  } else if (row.length) {
+    while (row.length < HEADERS_LEN) row.push("");
+    row[0] = orderId;
+    row[5] = account;
+    if (existing && existing.payload) {
+      const prev = existing.payload;
+      if (!trim(row[1])) row[1] = prev.createdAt || "";
+    }
+    payload = orderFromRow(row, tab, data.uploads || data.files);
+  } else {
+    payload = Object.assign({}, existing && existing.payload, data.order || data, {
+      id: orderId,
+      tabName: tab,
+      accountName: account
+    });
+  }
+  if (existing && existing.payload && (existing.payload.archivedSlim || existing.payload.mediaPurgedAt)) {
+    const slim = preserveSlimOnUpsert(existing.payload, payload);
+    if (slim) payload = slim;
+  } else if (existing && existing.payload) {
+    const prev = existing.payload;
+    if (prev.requirementFiles && !(payload.requirementFiles && payload.requirementFiles.length)) {
+      payload.requirementFiles = prev.requirementFiles;
+    }
+    if ((!payload.revisions || !payload.revisions.length) && prev.revisions && prev.revisions.length) {
+      payload.revisions = prev.revisions;
+    }
+    if (!trim(payload.revisionsData) && prev.revisionsData) payload.revisionsData = prev.revisionsData;
+    if (!trim(payload.messageText) && prev.messageText) payload.messageText = prev.messageText;
+    if ((!payload.messageThread || !payload.messageThread.length) && prev.messageThread) {
+      payload.messageThread = prev.messageThread;
+    }
+    mergeStoredFiles(prev, payload);
+  }
+  if (data.uploads && data.uploads.length && !(payload.archivedSlim || payload.mediaPurgedAt)) {
+    payload.requirementFiles = (payload.requirementFiles || []).concat(data.uploads);
+  }
+  payload.id = orderId;
+  payload.tabName = tab;
+  payload.accountName = payload.accountName || tab;
+  payload.updatedAt = new Date().toISOString();
+  if (!payload.createdAt) payload.createdAt = (existing && existing.payload && existing.payload.createdAt) || new Date().toISOString();
+  applyCompletedStamp(payload);
+  if (existing) {
+    await client.query(
+      `update public.sheet_orders
+       set tab_name = $2, account_name = $3, payload = $4::jsonb, updated_at = now()
+       where order_id = $1`,
+      [orderId, tab, payload.accountName, JSON.stringify(payload)]
+    );
+  } else {
+    await client.query(
+      `insert into public.sheet_orders (order_id, tab_name, account_name, payload, created_at, updated_at)
+       values ($1,$2,$3,$4::jsonb,$5,now())`,
+      [orderId, tab, payload.accountName, JSON.stringify(payload), payload.createdAt]
+    );
+  }
+  await touchHanif(client, payload);
+  return { ok: true, action: "upsertOrder", orderId: orderId, tab: tab, order: payload };
 }
 
 async function deleteOrder(data) {
   const orderId = trim(data.orderId);
   if (!orderId) return { ok: false, action: "deleteOrder", error: "Order ID is required." };
-  const forced = forcedAccount(data);
   return withClient(async function (client) {
     const existing = (await client.query("select * from public.sheet_orders where order_id = $1", [orderId])).rows[0];
-    if (existing && forced && !tabMatches(existing.tab_name, forced) && !tabMatches(existing.account_name, forced)) {
-      return { ok: false, action: "deleteOrder", error: "You can only delete orders for " + forced + "." };
+    if (!existing || !canAccessOrder(data, existing)) {
+      return { ok: false, action: "deleteOrder", error: "Order was not found for this account." };
     }
     await client.query("delete from public.sheet_orders where order_id = $1", [orderId]);
     await client.query("delete from public.sheet_hanif_records where order_id = $1", [orderId]);
@@ -904,7 +931,7 @@ async function updateOrderStatus(data) {
   if (!orderId) return { ok: false, error: "Order ID is required." };
   return withClient(async function (client) {
     const existing = (await client.query("select * from public.sheet_orders where order_id = $1", [orderId])).rows[0];
-    if (!existing) return { ok: false, error: "Order was not found." };
+    if (!existing || !canAccessOrder(data, existing)) return { ok: false, error: "Order was not found." };
     let payload = Object.assign({}, existing.payload);
     if (data.boardStatus || data.status || data.overallStatus || data.statusLabel) {
       const nextBoard = parseBoardStatus(data.boardStatus || data.status || data.overallStatus || data.statusLabel);
@@ -941,7 +968,7 @@ async function updateOrderSchedule(data) {
   if (!orderId) return { ok: false, error: "Order ID is required." };
   return withClient(async function (client) {
     const existing = (await client.query("select * from public.sheet_orders where order_id = $1", [orderId])).rows[0];
-    if (!existing) return { ok: false, error: "Order was not found." };
+    if (!existing || !canAccessOrder(data, existing)) return { ok: false, error: "Order was not found." };
     const payload = Object.assign({}, existing.payload);
     if (data.placeOn != null || data.placeon != null) payload.placeOn = data.placeOn != null ? data.placeOn : data.placeon;
     if (data.placementStatus != null || data.placementstatus != null) payload.placementStatus = data.placementStatus != null ? data.placementStatus : data.placementstatus;
@@ -964,7 +991,7 @@ async function updateOrderNames(data) {
   if (!orderId) return { ok: false, error: "Order ID is required." };
   return withClient(async function (client) {
     const existing = (await client.query("select * from public.sheet_orders where order_id = $1", [orderId])).rows[0];
-    if (!existing) return { ok: false, error: "Order was not found." };
+    if (!existing || !canAccessOrder(data, existing)) return { ok: false, error: "Order was not found." };
     const payload = Object.assign({}, existing.payload);
     if (data.businessName != null) payload.businessName = trim(data.businessName);
     if (data.clientName != null) payload.clientName = trim(data.clientName);
@@ -983,7 +1010,7 @@ async function updateRevisionsData(data) {
   if (!orderId) return { ok: false, error: "Order ID is required." };
   return withClient(async function (client) {
     const existing = (await client.query("select * from public.sheet_orders where order_id = $1", [orderId])).rows[0];
-    if (!existing) return { ok: false, error: "Order was not found." };
+    if (!existing || !canAccessOrder(data, existing)) return { ok: false, error: "Order was not found." };
     const payload = Object.assign({}, existing.payload);
     payload.revisionsData = data.revisionsData != null ? String(data.revisionsData) : payload.revisionsData;
     if (data.revisions) payload.revisions = data.revisions;
@@ -1314,6 +1341,7 @@ async function handle(data) {
       return { ok: true, action: action || "ensureTabs", tabs: await workbookTabs(client), sheetColumns: HEADERS_LEN };
     });
   }
+  if (action === "createOrder") return createOrder(data);
   if (action === "upsertOrder" || action === "upsert" || (!action && (data.row || data.orderId || data.order))) {
     return upsertOrder(data);
   }

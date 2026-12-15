@@ -30,6 +30,7 @@
   const scheduleModalTitle = document.getElementById("schedule-modal-title");
 
   const ACCOUNT_FILTER_KEY = "owlistic.recordsAccountFilter";
+  let liveOrderIds = null;
 
   function accountNamesMatch(left, right) {
     if (auth.sameAccount) return auth.sameAccount(left, right);
@@ -97,7 +98,6 @@
 
   function orderMatchesSelectedAccount(order) {
     if (!accountFilter || !accountFilter.value) return true;
-    if (order.accountId && order.accountId === accountFilter.value) return true;
     const account = selectedAccountRecord();
     const names = [];
     if (account) {
@@ -105,7 +105,7 @@
     }
     names.push(selectedAccountName());
     return names.filter(Boolean).some(function (name) {
-      return accountNamesMatch(order.accountName, name) || accountNamesMatch(order.tabName, name);
+      return auth.belongsToAccount(order.accountName, name) || auth.belongsToAccount(order.tabName, name);
     });
   }
 
@@ -1198,7 +1198,9 @@
   }
 
   function render() {
-    const all = auth.visibleOrders();
+    const all = auth.visibleOrders().filter(function (order) {
+      return !liveOrderIds || liveOrderIds.has(order.id);
+    });
     updateTabCounts(all);
     if (activeTab === "hanif-costing") return;
     closeCompletePop();
@@ -1688,127 +1690,28 @@
     });
   }
 
-  function applySheetOrders(result) {
-    if (!result || result.skipped) return;
-    const list = result.orders || [];
-    // If the server still has an ID this browser once deleted, the row is live
-    // again (or was never removed). Never push deleteOrder from a poll.
-    const repairBefore = {};
-    list.forEach(function (order) {
-      if (!order || !order.id) return;
-      repairBefore[order.id] = {
-        fiverrId: order.fiverrId || "",
-        fiverrGigUrl: order.fiverrGigUrl || "",
-        whatsapp: order.whatsapp || "",
-        name: order.name || "",
-        paymentStatus: order.paymentStatus || ""
-      };
-    });
-    if (result.ok && typeof store.replaceOrders === "function") {
-      if (!list.length && store.getOrders && store.getOrders().length) return;
-      store.replaceOrders(list);
-      if (window.OwlisticSheet && typeof window.OwlisticSheet.sync === "function") {
-        store.getOrders().forEach(function (order) {
-          const before = repairBefore[order.id];
-          if (!before) return;
-          if (order.pendingSave) return;
-          const needsRepair = store.orderNeedsProfileRepair
-            ? store.orderNeedsProfileRepair(before, order)
-            : (!String(before.fiverrId || "").trim() && String(order.fiverrId || "").trim());
-          if (needsRepair) {
-            const missingUrls = (order.requirementFiles || []).some(function (file) {
-              return file && file.name && !(file.url || file.imageUrl || file.link);
-            });
-            // Never push a profile repair that would wipe Drive file links.
-            if (!missingUrls) {
-              window.OwlisticSheet.sync(order, { skipUploads: true }).catch(function () {});
-            }
-          }
-        });
-      }
-      return;
-    }
-    if (list.length && typeof store.importOrders === "function") {
-      store.importOrders(list);
-    }
-  }
-
   let liveTimer = null;
   let liveInFlight = false;
   let liveQueued = false;
   let liveFullQueued = false;
 
-  function applyOrderDigest(result) {
-    if (!result || !result.ok || !result.orders) return { changed: false, missing: false };
-    const incoming = result.orders;
-    let changed = false;
-    let missing = false;
-    incoming.forEach(function (row) {
-      if (!row || !row.id) return;
-      if (store.isDeletedOrder && store.isDeletedOrder(row.id)) {
-        missing = true;
-        return;
-      }
-      const existing = store.getOrder(row.id, row);
-      if (!existing) {
-        missing = true;
-        store.upsertOrder({
-          id: row.id,
-          accountName: row.accountName || row.tabName || "",
-          tabName: row.tabName || row.accountName || "",
-          boardStatus: row.boardStatus || "in-progress",
-          overallStatus: row.overallStatus || "",
-          createdAt: row.createdAt,
-          updatedAt: row.updatedAt,
-          pendingSave: false
-        });
-        changed = true;
-        return;
-      }
-      const nextTab = tabOf({
-        boardStatus: row.boardStatus,
-        overallStatus: row.overallStatus
-      }) || row.boardStatus || "";
-      const currentTab = tabOf(existing);
-      const incomingTs = Date.parse(row.updatedAt || "") || 0;
-      const localTs = Date.parse(existing.updatedAt || "") || 0;
-      if (nextTab && nextTab !== currentTab && (incomingTs >= localTs || incomingTs === 0)) {
-        if (store.setBoardStatus) store.setBoardStatus(existing, nextTab);
-        else {
-          existing.boardStatus = nextTab;
-          existing.overallStatus = (store.boardStatusLabel && store.boardStatusLabel(nextTab)) || nextTab;
-        }
-        if (row.updatedAt) existing.updatedAt = row.updatedAt;
-        store.upsertOrder(existing);
-        changed = true;
-        return;
-      }
-      if (incomingTs > localTs && row.updatedAt) {
-        existing.updatedAt = row.updatedAt;
-        if (nextTab && store.setBoardStatus) store.setBoardStatus(existing, nextTab);
-        store.upsertOrder(existing);
-        changed = true;
-      }
+  function applySheetOrders(result) {
+    if (!result || !result.ok) return;
+    const orders = result.orders || [];
+    liveOrderIds = new Map(orders.map(function (order) { return [order.id, Date.parse(order.updatedAt) || 0]; }));
+    store.replaceOrders(orders, { useServerSchedule: true });
+  }
+
+  function digestNeedsFullRefresh(orders) {
+    if (!liveOrderIds || orders.length !== liveOrderIds.size) return true;
+    return orders.some(function (row) {
+      return !liveOrderIds.has(row.id) || (Date.parse(row.updatedAt) || 0) !== liveOrderIds.get(row.id);
     });
-    if (auth.isSuperAdmin && auth.isSuperAdmin()) {
-      const liveIds = incoming.map(function (row) { return row && row.id; }).filter(Boolean);
-      const localCount = (store.getOrders() || []).length;
-      if (!liveIds.length && localCount > 2) missing = true;
-    }
-    const local = store.getOrders ? store.getOrders() : [];
-    if (incoming.length && local.length && incoming.length > local.length) missing = true;
-    return { changed: changed, missing: missing };
   }
 
   function paintLiveOrders(result, fromDigest) {
     if (fromDigest) {
-      const applied = applyOrderDigest(result);
-      if (applied.missing) {
-        refreshLive(true);
-        if (applied.changed) render();
-        return;
-      }
-      if (applied.changed) render();
+      if (digestNeedsFullRefresh(result.orders || [])) refreshLive(true);
       return;
     }
     applySheetOrders(result);

@@ -1217,17 +1217,6 @@
     return attempt();
   }
 
-  function orderIdNumber(id) {
-    const match = String(id || "").match(/(\d+)/);
-    return match ? parseInt(match[1], 10) : 0;
-  }
-
-  function padOrderId(n) {
-    if (store && typeof store.padOrderId === "function") return store.padOrderId(n);
-    const s = String(n || 0);
-    return "ORD-" + (s.length >= 3 ? s : ("000" + s).slice(-3));
-  }
-
   function adoptId(order, newId) {
     if (!order || !newId) return order;
     if (store && typeof store.adoptOrderId === "function") {
@@ -1277,51 +1266,6 @@
     } catch (err) {
       return null;
     }
-  }
-
-  function allocateSheetOrderId(order) {
-    const incoming = order || {};
-    const stored = liveOrder(incoming) || incoming;
-    const incomingTs = Date.parse(incoming.updatedAt || incoming.createdAt || "") || 0;
-    const storedTs = Date.parse(stored.updatedAt || stored.createdAt || "") || 0;
-    const current = incomingTs >= storedTs
-      ? Object.assign({}, stored, incoming)
-      : Object.assign({}, incoming, stored);
-    const forceNew = Boolean(incoming.isNewOrder || incoming._isNewOrder);
-
-    return fetchNextOrderId().then(function (remoteId) {
-      return hasOrder(current).then(function (result) {
-        if (result && (result.skipped || result.unsupported)) {
-          return current;
-        }
-        if (result && result.found) {
-          if (forceNew && remoteId && remoteId !== current.id) {
-            return adoptId(current, remoteId);
-          }
-          return current;
-        }
-        if (!current.id && remoteId) {
-          return adoptId(current, remoteId);
-        }
-        return current;
-      });
-    }).catch(function () {
-      return current;
-    });
-  }
-
-  function bumpLocalOrderId(order) {
-    let next = orderIdNumber(order && order.id) + 1;
-    let tries = 0;
-    const localOrders = store && typeof store.getOrders === "function" ? store.getOrders() : [];
-    while (tries < 80) {
-      const candidate = padOrderId(next);
-      const taken = localOrders.some(function (item) { return item && item.id === candidate; });
-      if (!taken) return adoptId(order, candidate);
-      next += 1;
-      tries += 1;
-    }
-    return adoptId(order, padOrderId(next));
   }
 
   function hasOrder(order) {
@@ -1829,137 +1773,62 @@
   }
 
   function sync(order, options) {
-    if (!order) {
-      return Promise.resolve({ skipped: true });
-    }
+    if (!order || !isConfigured()) return Promise.resolve({ skipped: true });
     if (order.archivedSlim || order.mediaPurgedAt) {
       return Promise.resolve({ ok: true, skipped: true, archivedSlim: true });
     }
-    const run = function () {
-      const start = options && options.skipUploads ? Promise.resolve([]) : uploadOrderFiles(liveOrder(order) || order);
-      return start.then(function (uploadResults) {
-        const uploadedLive = liveOrder(order) || order;
-        if (store && typeof store.upsertOrder === "function" && uploadedLive && uploadedLive.id) {
-          store.upsertOrder(uploadedLive);
-        }
-        function postOnce(current) {
-          const tabName = tabNameOf(accountNameOf(current));
-          const missing = filesMissingDrive(current).map(function (file) { return file.name; });
-          const uploadedNames = (uploadResults || []).filter(function (item) {
-            return item && item.file && item.file.url;
-          }).map(function (item) { return item.file.name; });
-          return postPayload({
-            action: "upsert",
-            orderId: current.id,
-            accountName: accountNameOf(current),
-            tabName: tabName,
-            businessName: current.businessName || "",
-            clientName: current.clientName || "",
-            placeOn: current.placeOn || "",
-            placementStatus: callStore("placementStatusOf", "placementStatusOf", current) || current.placementStatus || "Unscheduled",
-            scheduledBy: current.scheduledBy || "",
-            scheduleUpdatedAt: current.scheduleUpdatedAt || "",
-            placedAt: current.placedAt || "",
-            row: toRow(current),
-            order: cloneOrderForSave(current),
-            uploads: []
-          }).then(function (result) {
-            result = result || { ok: true };
-            result.skippedLarge = [];
-            result.uploadedNames = uploadedNames;
-            result.uploadedLocalIds = (uploadResults || []).map(function (item) {
-              return item && item.file && item.file.id;
-            }).filter(Boolean);
-            result.missingDriveFiles = missing;
-            result.orderId = (result && result.orderId) || current.id;
-            return result;
-          });
-        }
-
-        function writeAndConfirm(current, attempt) {
-          return postOnce(current).then(function (result) {
-            function retry() {
-              if (attempt >= 6) {
-                result = result || {};
-                result.ok = false;
-                result.confirmed = false;
-                result.error = result.error || "Order did not appear in the Google Sheet.";
-                return result;
-              }
-              return fetchNextOrderId().then(function (remoteId) {
-                if (remoteId && orderIdNumber(remoteId) > orderIdNumber(current.id)) {
-                  adoptId(current, remoteId);
-                } else {
-                  bumpLocalOrderId(current);
-                }
-                return writeAndConfirm(current, attempt + 1);
-              });
-            }
-            if (result && result.ok === false) {
-              const err = String((result && result.error) || "");
-              const idTaken = /you can only save orders for/i.test(err) ||
-                /could not allocate a unique order id/i.test(err);
-              if (isSheetApiUrl(getWebAppUrl())) {
-                if (idTaken && attempt < 6) return retry();
-                result.confirmed = false;
-                return result;
-              }
-              return retry();
-            }
-            if (isSheetApiUrl(getWebAppUrl())) {
-              if (result && result.ok !== false && result.action === "upsertOrder") {
-                if (result.orderId && result.orderId !== current.id) {
-                  adoptId(current, result.orderId);
-                }
-                if (result.order && store && typeof store.upsertOrder === "function") {
-                  store.upsertOrder(Object.assign({}, current, result.order, {
-                    id: result.orderId || current.id,
-                    pendingSave: false
-                  }));
-                }
-                const missing = result.missingDriveFiles || [];
-                result.ok = missing.length === 0;
-                result.confirmed = missing.length === 0;
-                result.orderId = result.orderId || current.id;
-                if (result.confirmed && store && typeof store.markOrderSaved === "function") {
-                  store.markOrderSaved(result.orderId);
-                }
-                if (missing.length) {
-                  result.error = missing.length === 1
-                    ? missing[0] + " is not in Google Drive. Re-attach it and click Save."
-                    : missing.length + " files are not in Google Drive. Re-attach them and click Save.";
-                }
-                return result;
-              }
-              result = result || {};
-              result.ok = false;
-              result.confirmed = false;
-              result.error = result.error || "Could not save this order.";
-              return result;
-            }
-            return confirmSheetWrite(current, { timeout: 2500 }).then(function (confirm) {
-              if (confirm && confirm.found) {
-                result.ok = true;
-                result.confirmed = true;
-                result.orderId = current.id;
-                result.tab = confirm.tab || "";
-                if (store && typeof store.markOrderSaved === "function") {
-                  store.markOrderSaved(current.id);
-                }
-                return result;
-              }
-              return retry();
-            });
-          });
-        }
-
-        return allocateSheetOrderId(liveOrder(order) || order).then(function (current) {
-          return writeAndConfirm(current, 0);
-        });
+    const run = async function () {
+      let current = liveOrder(order) || order;
+      if (order.submissionId && store.getOrders) {
+        current = store.getOrders().find(function (item) {
+          return item.submissionId === order.submissionId;
+        }) || current;
+      }
+      if (current.pendingCreation == null && current.pendingSave && !current.submissionId) {
+        // Preserve drafts that were saved in the browser before this version.
+        const known = await fetchOrder(current);
+        if (!known || !known.ok) return { ok: false, confirmed: false, error: "Could not check this draft. Try Save again." };
+        const remote = known.order;
+        current.pendingCreation = !remote || remote.createdAt !== current.createdAt;
+        if (current.pendingCreation) current.submissionId = global.crypto.randomUUID();
+        store.upsertOrder(current);
+      }
+      const uploaded = options && options.skipUploads ? [] : await uploadOrderFiles(current);
+      current = liveOrder(current) || current;
+      const accountName = accountNameOf(current);
+      const missing = filesMissingDrive(current).map(function (file) { return file.name; });
+      const result = await postPayload({
+        action: current.pendingCreation ? "createOrder" : "upsert",
+        submissionId: current.submissionId,
+        orderId: current.id,
+        accountName: accountName,
+        tabName: tabNameOf(accountName),
+        row: toRow(current),
+        order: cloneOrderForSave(current),
+        uploads: []
       });
+      if (!result || !result.ok || result.action !== "upsertOrder" || !result.orderId) {
+        return { ok: false, confirmed: false, error: (result && result.error) || "Could not save this order." };
+      }
+      if (result.orderId !== current.id) adoptId(current, result.orderId);
+      store.upsertOrder(Object.assign({}, current, result.order, {
+        id: result.orderId,
+        pendingCreation: false,
+        pendingSave: false
+      }));
+      const completed = uploaded.filter(function (item) { return item && item.file && item.file.url; });
+      result.uploadedNames = completed.map(function (item) { return item.file.name; });
+      result.uploadedLocalIds = completed.map(function (item) { return item.file.id; }).filter(Boolean);
+      result.skippedLarge = [];
+      result.missingDriveFiles = missing;
+      result.ok = result.confirmed = !missing.length;
+      if (missing.length) result.error = missing.length === 1
+        ? missing[0] + " is not in Google Drive. Re-attach it and click Save."
+        : missing.length + " files are not in Google Drive. Re-attach them and click Save.";
+      return result;
     };
     if (options && options.bypassQueue) return run();
-    return enqueueOrderWrite(order.id, run);
+    return enqueueOrderWrite(order.submissionId || order.id, run);
   }
 
   function parseJson(text) {
@@ -1996,33 +1865,6 @@
     return createdAccountTabs();
   }
 
-  function tabMatchesAllowed(name, allowed) {
-    const key = tabNameOf(name).toLowerCase();
-    if (!key) return false;
-    for (let i = 0; i < (allowed || []).length; i += 1) {
-      const wanted = tabNameOf(allowed[i]).toLowerCase();
-      if (!wanted) continue;
-      if (key === wanted) return true;
-      if (key.indexOf(wanted + " ") === 0) return true;
-    }
-    return false;
-  }
-
-  function isLeftoverTab(name) {
-    return /^(unassigned|sheet1|users)$/i.test(tabNameOf(name));
-  }
-
-  function orderOnCreatedAccountTab(order, allowed) {
-    if (isLeftoverTab(order && order.tabName)) return false;
-    const session = global.OwlisticAuth && global.OwlisticAuth.getSession && global.OwlisticAuth.getSession();
-    const role = String((session && session.role) || "").toLowerCase().replace(/\s+/g, "");
-    if (role === "superadmin" || role === "admin") return true;
-    if (!allowed || !allowed.length) return false;
-    if (tabMatchesAllowed(order && order.tabName, allowed)) return true;
-    if (order && order.tabName) return false;
-    return tabMatchesAllowed(order && order.accountName, allowed);
-  }
-
   function fetchOrders() {
     if (!isConfigured()) {
       return Promise.resolve({ skipped: true, orders: [] });
@@ -2050,9 +1892,7 @@
           orders: []
         };
       }
-      const orders = (data.orders || []).filter(function (order) {
-        return orderOnCreatedAccountTab(order, tabs);
-      });
+      const orders = data.orders || [];
       if (data.workbookTabs && data.workbookTabs.length) rememberWorkbookTabs(data.workbookTabs);
       return { ok: true, orders: orders, sheetColumns: data.sheetColumns || 0, workbookTabs: data.workbookTabs || [] };
     }).catch(function () {

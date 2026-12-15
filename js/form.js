@@ -1306,7 +1306,8 @@
     document.getElementById("order-id").value = saved.id;
     editMeta.hidden = false;
     if (deleteOrderBtn) deleteOrderBtn.hidden = false;
-    editMeta.textContent = "Editing " + saved.id + " · Created " + store.formatDateTime(saved.createdAt) + " · Last updated " + store.formatDateTime(saved.updatedAt);
+    editMeta.textContent = saved.pendingCreation ? "Unsaved draft" :
+      "Editing " + saved.id + " · Created " + store.formatDateTime(saved.createdAt) + " · Last updated " + store.formatDateTime(saved.updatedAt);
     if (saved.requirementFiles) {
       requirementFiles = store.mergeRequirementFiles
         ? store.mergeRequirementFiles(requirementFiles, saved.requirementFiles)
@@ -1360,33 +1361,6 @@
     }).catch(function () {});
   }
 
-  let lastClaimedOrderId = "";
-
-  function claimFreeOrderId(saved) {
-    const sheet = window.OwlisticSheet;
-    if (!sheet || !saved) return Promise.resolve(saved);
-    if (!saved.isNewOrder) return Promise.resolve(saved);
-    const nextIdPromise = typeof sheet.fetchNextOrderId === "function"
-      ? sheet.fetchNextOrderId()
-      : Promise.resolve("");
-    const hasPromise = typeof sheet.hasOrder === "function"
-      ? sheet.hasOrder(saved)
-      : Promise.resolve({ skipped: true, found: false });
-    return Promise.all([nextIdPromise, hasPromise]).then(function (parts) {
-      const remoteId = String(parts[0] || "").trim();
-      const has = parts[1] || {};
-      if (has.skipped || !has.found) return saved;
-      if (!remoteId || remoteId === saved.id) return saved;
-      if (store.adoptOrderId) store.adoptOrderId(saved.id, remoteId, saved);
-      saved.id = remoteId;
-      saved.isNewOrder = true;
-      applySavedOrder(saved);
-      return saved;
-    }).catch(function () {
-      return saved;
-    });
-  }
-
   function writeOrderToSheet(saved) {
     const sheet = window.OwlisticSheet;
     if (!sheet || typeof sheet.sync !== "function") {
@@ -1398,7 +1372,7 @@
       submitBtn.textContent = "Saving…";
     }
     return sheet.sync(saved, { skipUploads: !pendingFiles.length }).then(function (syncResult) {
-      const live = store.getOrder((syncResult && syncResult.orderId) || saved.id) || saved;
+      const live = store.getOrder((syncResult && syncResult.orderId) || saved.id, saved) || saved;
       if (live && live.id) saved.id = live.id;
       applySavedOrder(live);
       if (syncResult && syncResult.skipped) {
@@ -1452,17 +1426,15 @@
       if (!silent && isAdmin() && !lockedAccount()) {
         return { empty: true, sheet: { error: "Select an account before saving." } };
       }
-      const isNewOrder = !String(document.getElementById("order-id").value || "").trim();
       const saved = store.upsertOrder(collectOrder());
-      if (isNewOrder) saved.isNewOrder = true;
+      applySavedOrder(saved);
       if (silent) {
-        applySavedOrder(saved);
         const sheet = window.OwlisticSheet;
         const pending = sheet && sheet.filesNeedingDrive ? sheet.filesNeedingDrive(saved) : [];
         if (pending.length && sheet.uploadOrderFiles) {
           sheet.uploadOrderFiles(saved).then(function () {
             const live = store.getOrder ? store.getOrder(saved.id) : saved;
-            if (live && sheet.sync) {
+            if (live && !live.pendingCreation && sheet.sync) {
               return sheet.sync(live, { skipUploads: true }).then(function () {
                 applySavedOrder(store.getOrder ? store.getOrder(saved.id) : live);
               });
@@ -1474,10 +1446,7 @@
       if (submitBtn) {
         submitBtn.textContent = "Saving…";
       }
-      return claimFreeOrderId(saved).then(function (ready) {
-        if (ready && ready.id) lastClaimedOrderId = ready.id;
-        return writeOrderToSheet(ready);
-      });
+      return writeOrderToSheet(saved);
     });
   }
 
@@ -1511,7 +1480,6 @@
       const tab = saved.tabName || saved.accountName || "";
       window.history.replaceState({}, "", "index.html?order=" + encodeURIComponent(saved.id) + (tab ? "&tab=" + encodeURIComponent(tab) : ""));
     }
-    lastClaimedOrderId = saved.id;
     return saved;
   }
 

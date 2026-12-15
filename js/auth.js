@@ -41,7 +41,6 @@
     if (!wanted || !name) return false;
     if (name === wanted) return true;
     if (name.indexOf(wanted + " ") === 0) return true;
-    if (wanted.indexOf(name + " ") === 0) return true;
     return false;
   }
 
@@ -268,12 +267,8 @@
     if (!current) return false;
     if (isSuperAdmin(current)) return true;
     const wanted = accountName(current);
-    if (sameAccount(order && order.accountName, wanted) || belongsToAccount(order && order.accountName, wanted)) return true;
-    return visibleAccounts(current).some(function (account) {
-      return (order && order.accountId && order.accountId === account.id) ||
-        belongsToAccount(order && order.accountName, account.name) ||
-        belongsToAccount(order && order.accountName, store.accountLabel(account));
-    });
+    return Boolean(order && (belongsToAccount(order.accountName, wanted) ||
+      belongsToAccount(order.tabName, wanted)));
   }
 
   function visibleOrders(session) {
